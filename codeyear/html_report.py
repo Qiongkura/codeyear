@@ -20,14 +20,14 @@ from .card import THEMES as CARD_THEMES
 from .card import build_svg as build_card_svg
 from .stats import (
     ReportStats,
+    calendar_peak,
     date_window,
     fmt_human,
     fmt_int,
     language_breakdown,
     month_labels,
-    month_numbers,
+    month_periods,
     parse_daily,
-    peak_month,
     window_months,
 )
 
@@ -464,12 +464,12 @@ JS = r"""
     counters.forEach(el=>cio.observe(el));
   }
 
-  const filters = $$('.filter');
+  const filters = $$('#index [data-filter]');
   const rows = $$('.index-table tbody tr');
   const countEl = document.getElementById('row-count');
   const searchEl = document.getElementById('repo-search');
   const applyFilter = ()=>{
-    const active = document.querySelector('.filter.on');
+    const active = document.querySelector('#index [data-filter].on');
     const f = active ? active.dataset.filter : 'all';
     const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
     let n=0;
@@ -682,7 +682,7 @@ def build_table(stats: ReportStats) -> str:
     <table class="index-table">
       <thead><tr>
         <th>NO</th><th>仓库</th><th>一句话（README 原文）</th><th>栈</th>
-        <th>自有代码</th><th>最近提交</th><th>状态</th>
+        <th>筛选后的变更行数</th><th>最近提交</th><th>状态</th>
       </tr></thead>
       <tbody>{''.join(rows)}</tbody>
     </table>
@@ -796,29 +796,30 @@ def build_records(stats: ReportStats) -> str:
 def build_monthly(stats: ReportStats) -> str:
     max_v = max(stats.monthly) or 1
     labels = month_labels(stats)
-    numbers = month_numbers(stats)
-    _peak_idx, peak = peak_month(stats)
+    periods = month_periods(stats)
+    peak = calendar_peak(stats)
 
-    def column(month: int, value: int) -> str:
+    def column(index: int, value: int) -> str:
         pct = max(value / max_v * 100, 1.5)
         label = (
             f'<b style="bottom:calc({pct:.1f}% + 3px)">{value:,}</b>'
             if value else ""
         )
         return (
-            f'<div class="month-col{" peak" if value == max_v and value > 0 else ""}" '
-            f'data-tip="{month} 月 · {value} 次提交" '
-            f'aria-label="{month} 月 · {value} 次提交">'
+            f'<div class="month-col{" peak" if index == peak.slot else ""}" '
+            f'data-tip="{periods[index]} · {value} 次提交" '
+            f'aria-label="{periods[index]} · {value} 次提交">'
             f'<i style="height:{pct:.1f}%"></i>{label}</div>'
         )
 
-    cols = "".join(
-        column(numbers[i] if i < len(numbers) else i + 1, v)
-        for i, v in enumerate(stats.monthly)
-    )
+    cols = "".join(column(i, v) for i, v in enumerate(stats.monthly))
     tick_html = "".join(f"<span>{escape(label)}</span>" for label in labels)
+    caption = (
+        f'· 峰值 {peak.label("zh", include_year=stats.rolling)} · {peak.count} 次'
+        if peak.count else "· 每个月的提交次数"
+    )
     return _panel(
-        f"月度节奏 <b>· 峰值 {peak:02d} 月 · {max_v} 次</b>",
+        f"月度节奏 <b>{caption}</b>",
         f'<div class="month-chart" role="img" aria-label="月度提交次数">{cols}</div>'
         f'<div class="month-labels">{tick_html}</div>',
         span=True,
@@ -921,18 +922,21 @@ def build_messages(stats: ReportStats) -> str:
 def build_adddel(stats: ReportStats) -> str:
     ins, deleted = stats.insertions, stats.deletions
     total = max(ins + deleted, 1)
-    ratio = deleted / max(ins, 1)
+    if ins:
+        ratio_note = f"删除 / 新增 = {deleted / ins:.0%}。"
+    else:
+        ratio_note = "仅有删除，没有新增。" if deleted else "没有行变更。"
     body = (
         f'<div class="pair">'
         f'<i style="width:{ins / total * 100:.1f}%;background:var(--ink)"></i>'
         f'<i style="width:{deleted / total * 100:.1f}%;background:var(--acc)"></i></div>'
         f'<div class="stack-labels"><span>新增 {fmt_human(ins)} 行</span>'
         f'<span>删除 {fmt_human(deleted)} 行</span></div>'
-        f'<p class="num-note">删除 / 新增 = {ratio:.0%}。'
+        f'<p class="num-note">{ratio_note}'
     )
     if stats.largest_deletion:
         ld = stats.largest_deletion
-        body += (f'最大的一次删除 {fmt_int(ld["lines"])} 行'
+        body += (f' 最大的一次删除 {fmt_int(ld["lines"])} 行'
                  f'（{escape(ld["repo"])}，{ld["date"]}）。')
     body += "</p>"
 
@@ -1195,11 +1199,13 @@ def build_compare(stats: ReportStats) -> str:
     cur_monthly = list(stats.monthly) + [0] * (12 - len(stats.monthly))
     chart_max = max([1, *prev_monthly[:12], *cur_monthly[:12]])
     labels = month_labels(stats)
-    numbers = month_numbers(stats)
+    periods = month_periods(stats)
+    prev_periods = previous.get("previous_month_periods") or [
+        f"{prev_year}-{m:02d}" for m in range(1, 13)
+    ]
     cols = []
     for i in range(12):
         pv, cv = prev_monthly[i], cur_monthly[i]
-        month_no = numbers[i] if i < len(numbers) else i + 1
         pp = pv / chart_max * 100
         cp = cv / chart_max * 100
         prev_label = (
@@ -1211,28 +1217,21 @@ def build_compare(stats: ReportStats) -> str:
         cols.append(
             f'<div class="cmp-col"><div class="cmp-bars">'
             f'<div class="cmp-bar prev"><i style="height:{pp:.1f}%" '
-            f'data-tip="{prev_year} · {month_no} 月 · {pv} 次提交"></i>'
+            f'data-tip="{escape(prev_periods[i])} · {pv} 次提交"></i>'
             f"{prev_label}</div>"
             f'<div class="cmp-bar cur"><i style="height:{cp:.1f}%" '
-            f'data-tip="{stats.year} · {month_no} 月 · {cv} 次提交"></i>'
+            f'data-tip="{periods[i]} · {cv} 次提交"></i>'
             f"{cur_label}</div>"
             f'</div><span>{escape(labels[i]) if i < len(labels) else i + 1}</span></div>'
         )
     notes = []
-    cur_peak = max(cur_monthly[:12])
-    prev_peak = max(prev_monthly[:12])
-    if cur_peak:
-        ci = cur_monthly.index(cur_peak)
-        notes.append(
-            f"<span>今年峰值 {numbers[ci] if ci < len(numbers) else ci + 1} 月 · "
-            f"{cur_peak:,} 次</span>"
-        )
-    if prev_peak:
-        pi = prev_monthly.index(prev_peak)
-        notes.append(
-            f"<span>去年峰值 {numbers[pi] if pi < len(numbers) else pi + 1} 月 · "
-            f"{prev_peak:,} 次</span>"
-        )
+    peaks = [("本期" if stats.rolling else "今年", calendar_peak(stats)._asdict()),
+             ("上期" if stats.rolling else "去年", previous.get("previous_peak"))]
+    for name, peak in peaks:
+        if peak and peak["count"]:
+            period = (f'{peak["year"]}-{peak["month"]:02d}' if stats.rolling
+                      else f'{peak["month"]} 月')
+            notes.append(f'<span>{name}峰值 {period} · {peak["count"]:,} 次</span>')
 
     chart = (
         f'<div class="cmp-chart" role="img" aria-label="月度同比柱状图">'
@@ -1252,11 +1251,11 @@ def build_compare(stats: ReportStats) -> str:
 
 
 def build_numbers(stats: ReportStats) -> str:
-    total_lines = max(stats.lines_changed, 1)
     details = stats.repo_details
+    total_lines = sum(d["lines"] for d in details)
     by_lines = sorted(details, key=lambda d: (-d["lines"], -d["commits"]))
     top = by_lines[0] if by_lines else None
-    top_share = top["lines"] / total_lines * 100 if top else 0
+    top_share = top["lines"] / total_lines * 100 if top and total_lines else 0
     others = [d for d in by_lines[1:6] if d["lines"] > 0]
     max_other = max((d["lines"] for d in others), default=1)
     other_rows = "".join(
@@ -1285,7 +1284,7 @@ def build_numbers(stats: ReportStats) -> str:
         for i, (name, n) in enumerate(rows_lang)
     )
 
-    max_file = max((n for _, n in stats.top_files), default=1)
+    max_file = max((n for _, n in stats.top_files), default=0) or 1
     file_rows = "".join(
         f'<div class="file-line"><div class="file-path" data-raw>{escape(path)}</div>'
         f'<div class="file-meta"><div class="bar-track">'
@@ -1303,7 +1302,7 @@ def build_numbers(stats: ReportStats) -> str:
         <h3>代码构成 <b>· 头部集中度（按行数）</b></h3>
         <div class="stack">
           <i style="width:{top_share:.1f}%;background:var(--acc)"></i>
-          <i style="width:{100 - top_share:.1f}%;background:var(--ink)"></i>
+          <i style="width:{100 - top_share if total_lines else 0:.1f}%;background:var(--ink)"></i>
         </div>
         {other_note}
         {other_rows}
@@ -1491,10 +1490,7 @@ def build_about(stats: ReportStats) -> str:
     public = stats.public_source
     if public:
         privacy_line = "这份报告根据公开 GitHub 数据生成；没有读取或上传本机代码。"
-        identity_line = (
-            "只统计该账号名下的公开仓库，以及 GitHub 能关联到该账号的提交；"
-            "不读取私有仓库。"
-        )
+        identity_line = "统计 GitHub 能关联到该账号的公开仓库提交，不读取私有仓库。"
         merge_line = f"只统计 {stats.year} 年的提交；合并提交不计入。"
     else:
         privacy_line = "这份报告由 CodeYear 在你的电脑上生成，代码从未离开这台机器。"
@@ -1523,7 +1519,7 @@ def build_about(stats: ReportStats) -> str:
         <li>{merge_line}</li>
         <li>同一项目出现在多个目录时只保留提交最多的一个；同一 commit 只计一次。</li>
         <li>时间取 author date；跨时区协作时以提交者本地时间为准。</li>
-        <li>「自有代码」= 非空行；已剔除第三方库、生成工程与二进制。</li>
+        <li>「筛选后的变更行数」统计可识别且未被忽略的文件在报告期内累计新增和删除的行数。</li>
       </ul>
       {card_widget}
     </div>

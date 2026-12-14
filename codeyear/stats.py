@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
+from typing import NamedTuple
 
 from .keywords import extract_keywords
 from .languages import is_code_language
@@ -13,6 +14,8 @@ from .personas import Persona, build_persona
 from .scanner import Commit, RepoResult, matches_identity
 
 WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+MONTHS_EN = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 KNOWN_TYPES: set[str] = {
     "feat", "fix", "docs", "style", "refactor", "perf", "test", "tests",
@@ -99,6 +102,12 @@ class ReportStats:
     monthly_labels: list[str] = field(default_factory=list)
     monthly_months: list[int] = field(default_factory=list)
     quarter_labels: list[str] = field(default_factory=list)
+    total_commits_incomplete: bool = False
+
+    @property
+    def formatted_total_commits(self) -> str:
+        prefix = "≥" if self.total_commits_incomplete else ""
+        return f"{prefix}{self.total_commits:,}"
 
     def as_dict(self) -> dict:
         data = asdict(self)
@@ -131,6 +140,8 @@ def compare_summary(current: ReportStats, previous: ReportStats) -> dict:
         "previous_weekend_share": previous.weekend_share,
         "previous_night_share": previous.night_share,
         "previous_monthly": list(previous.monthly),
+        "previous_month_periods": month_periods(previous),
+        "previous_peak": calendar_peak(previous)._asdict(),
         # 今年 - 去年
         "commits": current.commit_count - previous.commit_count,
         "commits_pct": pct(current.commit_count, previous.commit_count),
@@ -276,21 +287,53 @@ def month_labels(stats: ReportStats) -> list[str]:
 
 
 def month_numbers(stats: ReportStats) -> list[int]:
-    """Numeric month for each bar, used in tooltips and peak captions."""
+    """Numeric ending month for each bar, retained for older consumers."""
     nums = list(getattr(stats, "monthly_months", None) or [])
     if len(nums) == 12:
         return nums
     return list(range(1, 13))
 
 
+def month_periods(stats: ReportStats) -> list[str]:
+    """Unambiguous chart labels, including both months of a merged bar."""
+    return [
+        "–".join(f"{year:04d}-{month:02d}" for year, month in group)
+        for group in month_slots(*date_window(stats))
+    ]
+
+
+class CalendarPeak(NamedTuple):
+    year: int
+    month: int
+    count: int
+    slot: int
+
+    def label(self, lang: str, *, include_year: bool) -> str:
+        if not self.count:
+            return "—"
+        if lang == "en":
+            name = MONTHS_EN[self.month - 1]
+            return f"{name} {self.year}" if include_year else name
+        return f"{self.year}-{self.month:02d}" if include_year else f"{self.month} 月"
+
+
+def calendar_peak(stats: ReportStats) -> CalendarPeak:
+    """Count each calendar month separately, even when two share a chart bar."""
+    counts: Counter[tuple[int, int]] = Counter()
+    for day, count in parse_daily(stats.daily).items():
+        if count:
+            counts[day.year, day.month] += count
+    if not counts:
+        return CalendarPeak(stats.year, 0, 0, -1)
+    year, month = min(counts, key=lambda ym: (-counts[ym], ym))
+    slots = month_slot_index(month_slots(*date_window(stats)))
+    return CalendarPeak(year, month, counts[year, month], slots.get((year, month), -1))
+
+
 def peak_month(stats: ReportStats) -> tuple[int, int]:
-    """(bar index, numeric month) of the busiest bar, or (-1, 0) if quiet."""
-    monthly = list(stats.monthly)
-    if not monthly or max(monthly) <= 0:
-        return -1, 0
-    idx = monthly.index(max(monthly))
-    numbers = month_numbers(stats)
-    return idx, numbers[idx] if idx < len(numbers) else idx + 1
+    """(bar index, numeric month) of the busiest month, or (-1, 0) if quiet."""
+    peak = calendar_peak(stats)
+    return peak.slot, peak.month
 
 
 def window_days(stats: ReportStats) -> int:
@@ -335,7 +378,9 @@ def language_breakdown(
     min_share: float = 0.01,
 ) -> tuple[list[tuple[str, int]], int]:
     """Top languages plus an "其他" bucket, dropping invisible slivers."""
-    total = sum(v for _, v in languages) or 1
+    total = sum(v for _, v in languages)
+    if not total:
+        return [], 0
     rows = [(name, n) for name, n in languages if n / total >= min_share][:limit]
     rest = total - sum(n for _, n in rows)
     if rest > 0 and rest / total >= min_share:
@@ -502,6 +547,9 @@ def build_stats(
         repo_files[repo.name] = Counter()
         for commit in unique:
             for change in commit.changes:
+                file_set.add((repo.name, change.path))
+                if change.lines <= 0:
+                    continue
                 lang_counter[change.lang] += change.lines
                 repo_langs[repo.name][change.lang] += change.lines
                 repo_line_counter[repo.name] += change.lines
@@ -512,7 +560,6 @@ def build_stats(
                     if del_lines > 0:
                         deleted_file_counter[display] += del_lines
                     repo_files[repo.name][change.path] += change.lines
-                file_set.add((repo.name, change.path))
 
     repo_details: list[dict] = []
     for repo, unique in selected:

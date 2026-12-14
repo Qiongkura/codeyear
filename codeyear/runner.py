@@ -57,10 +57,11 @@ def detect_identity() -> tuple[str, str] | None:
     return None
 
 
-def _cancelled_error() -> RuntimeError:
-    from .i18n import tr
+def check_cancelled(event: threading.Event | None) -> None:
+    if event is not None and event.is_set():
+        from .i18n import tr
 
-    return RuntimeError(tr(_CANCELLED))
+        raise RuntimeError(tr(_CANCELLED))
 
 
 def is_excluded(
@@ -100,7 +101,8 @@ def discover(
 ) -> list[tuple[Path, Path]]:
     seen: set[Path] = set()
     found: list[tuple[Path, Path]] = []
-    for root in roots:
+    for raw_root in roots:
+        root = raw_root.resolve()
         for repo in find_repos(root, max_depth=depth):
             resolved = repo.resolve()
             if is_excluded(resolved, root, exclude):
@@ -143,7 +145,7 @@ def scan(
     rolling: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> tuple[ReportStats, list[str]]:
-    labels = _root_labels(roots)
+    labels = _root_labels(list(dict.fromkeys(root.resolve() for root in roots)))
     results: list[RepoResult] = []
     warnings: list[str] = []
     total = len(repos)
@@ -171,31 +173,33 @@ def scan(
             "identity": identity,
             "aliases": aliases,
         }
+        if cancel_event is not None:
+            kwargs["cancel_check"] = lambda: check_cancelled(cancel_event)
         if rolling and scan_since_dt is not None and until_dt is not None:
             kwargs["since_dt"] = scan_since_dt
             kwargs["until_dt"] = until_dt
+            if compare:
+                kwargs["split_dt"] = since_dt
         elif compare:
             kwargs["since_year"] = year - 1
         result = scan_repo(repo, root, year, **kwargs)
-        if len(roots) > 1:
-            label = labels[root]
+        if len(labels) > 1:
+            label = labels[root.resolve()]
             old = result.name
-            new = label if old == label or old in {"", "."} else f"{label}/{old}"
+            new = label if repo == root else f"{label}/{old}"
             result.name = new
             for commit in result.commits:
                 commit.repo = new
         return result
 
-    def cancelled() -> bool:
-        return cancel_event is not None and cancel_event.is_set()
-
+    check_cancelled(cancel_event)
     if jobs <= 1:
         for i, (repo, root) in enumerate(repos):
-            if cancelled():
-                raise _cancelled_error()
+            check_cancelled(cancel_event)
             if progress:
                 progress(i, total, repo.name)
             result = prepare(repo, root)
+            check_cancelled(cancel_event)
             if result.warning:
                 warnings.append(f"{result.name}: {result.warning}")
             results.append(result)
@@ -209,8 +213,7 @@ def scan(
             }
             try:
                 for done, future in enumerate(as_completed(futures), 1):
-                    if cancelled():
-                        raise _cancelled_error()
+                    check_cancelled(cancel_event)
                     repo = futures[future]
                     try:
                         result = future.result()
@@ -227,6 +230,7 @@ def scan(
                     future.cancel()
                 raise
 
+    check_cancelled(cancel_event)
     root_label = " + ".join(str(root) for root in roots)
     if compare:
         if rolling and since_dt is not None:
@@ -235,7 +239,10 @@ def scan(
                 for r in results
             ]
             prev_results = [
-                replace(r, commits=[c for c in r.commits if c.dt < since_dt])
+                replace(
+                    r, commits=[c for c in r.commits if c.dt < since_dt],
+                    tags_in_year=r.previous_tags_in_year,
+                )
                 for r in results
             ]
         else:
@@ -245,7 +252,8 @@ def scan(
             ]
             prev_results = [
                 replace(
-                    r, commits=[c for c in r.commits if c.dt.year == year - 1]
+                    r, commits=[c for c in r.commits if c.dt.year == year - 1],
+                    tags_in_year=r.previous_tags_in_year,
                 )
                 for r in results
             ]
@@ -289,6 +297,7 @@ def scan(
             since_dt=since_dt,
             until_dt=until_dt,
         )
+    check_cancelled(cancel_event)
     return stats, warnings
 
 
@@ -299,7 +308,9 @@ def render(
     *,
     card_theme: str = "paper",
     lang: str = "zh",
+    cancel_event: threading.Event | None = None,
 ) -> list[tuple[str, Path]]:
+    check_cancelled(cancel_event)
     formats = formats or ALL_FORMATS
     out_dir.mkdir(parents=True, exist_ok=True)
     base = out_dir / f"codeyear-{stats.year}"
@@ -313,30 +324,39 @@ def render(
         )
         written.append(("JSON", path))
     if "html" in formats:
+        check_cancelled(cancel_event)
         written.append(("HTML", render_html(stats, base.with_suffix(".html"))))
+        check_cancelled(cancel_event)
         written.append(("HTML-EN", render_html_en(
             stats, out_dir / f"codeyear-{stats.year}-en.html")))
     if "png" in formats:
+        check_cancelled(cancel_event)
         written.append(("PNG", render_poster(stats, base.with_suffix(".png"))))
         if lang == "en":
+            check_cancelled(cancel_event)
             written.append(("PNG-EN", render_poster(
                 stats, out_dir / f"codeyear-{stats.year}-en.png", lang="en")))
     if "long" in formats:
+        check_cancelled(cancel_event)
         written.append(("LONG", render_long(
             stats, out_dir / f"codeyear-{stats.year}-long.png")))
         if lang == "en":
+            check_cancelled(cancel_event)
             written.append(("LONG-EN", render_long(
                 stats, out_dir / f"codeyear-{stats.year}-en-long.png",
                 lang="en")))
     if "card" in formats:
+        check_cancelled(cancel_event)
         cards = render_card(stats, out_dir / f"codeyear-{stats.year}-card.svg",
                             theme=card_theme)
         written.append(("CARD", cards[0]))
         written.append(("CARD-DARK", cards[1]))
+        check_cancelled(cancel_event)
         en_cards = render_card(
             stats, out_dir / f"codeyear-{stats.year}-card-en.svg",
             theme=card_theme, lang="en",
         )
         written.append(("CARD-EN", en_cards[0]))
         written.append(("CARD-DARK-EN", en_cards[1]))
+    check_cancelled(cancel_event)
     return written

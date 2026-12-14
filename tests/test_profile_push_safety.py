@@ -172,3 +172,52 @@ def test_clean_remote_creates_only_card_commit(tmp_path, monkeypatch):
     assert set(git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()) == {
         "README.md", "codeyear-2026-card-v1.svg", "codeyear-2026-card-v1-dark.svg"
     }
+
+
+def test_profile_preserves_unrelated_files_and_links(tmp_path):
+    repo, light, dark = setup_repo(tmp_path)
+    names = (
+        "codeyear-design-card.svg", "codeyear-2026-card-vintage.svg",
+        "codeyear-2025-card-v7.svg", "codeyear-2026-card-v1-dark.svg",
+    )
+    for name in names:
+        (repo / name).write_text("custom", encoding="utf-8")
+    external = "![example](https://example.org/codeyear-2025-card-v7.svg)"
+    readme = repo / "README.md"
+    readme.write_text(external + "\n", encoding="utf-8")
+    update_profile(repo, 2026, light, dark)
+    for name in names:
+        assert (repo / name).read_text(encoding="utf-8") == "custom"
+    assert external in readme.read_text(encoding="utf-8")
+    assert "codeyear-2026-card-v2.svg" in readme.read_text(encoding="utf-8")
+
+
+def test_profile_updates_markdown_card_in_subdirectory(tmp_path):
+    repo, light, dark = setup_repo(tmp_path)
+    assets = repo / "assets"
+    assets.mkdir()
+    old = assets / "codeyear-2025-card-en.svg"
+    old.write_text("old", encoding="utf-8")
+    readme = repo / "README.md"
+    readme.write_text("![CodeYear](./assets/codeyear-2025-card-en.svg)\n", encoding="utf-8")
+    update_profile(repo, 2026, light, dark)
+    assert readme.read_text(encoding="utf-8") == "![CodeYear](./assets/codeyear-2026-card-v1.svg)\n"
+    assert (assets / "codeyear-2026-card-v1.svg").read_bytes() == light.read_bytes()
+    assert not old.exists()
+    assert not update_profile(repo, 2026, light, dark)[1]
+
+
+def test_identical_cards_repair_readme_without_new_version(tmp_path, monkeypatch):
+    from codeyear import profile
+
+    repo, light, dark = setup_repo(tmp_path)
+    update_profile(repo, 2026, light, dark)
+    (repo / "README.md").write_text("# Profile\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "cards without block")
+    configure_remote(tmp_path, repo)
+    monkeypatch.setattr(profile, "_push", lambda *args: None)
+    assert update_profile(repo, 2026, light, dark, push=True)[1:] == (True, True)
+    assert git(repo, "diff", "--name-only", "HEAD^", "HEAD").strip() == "README.md"
+    assert "codeyear-2026-card-v1.svg" in (repo / "README.md").read_text(encoding="utf-8")
+    assert not update_profile(repo, 2026, light, dark)[1]

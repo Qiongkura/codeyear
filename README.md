@@ -118,7 +118,7 @@ codeyear github Qiongkura --year 2026 --out ./codeyear-github
 ```
 
 - 只读公开仓库，不会读取私有仓库。
-- **口径**：只统计该账号名下的公开仓库（GitHub `type=owner`），以及 GitHub 能关联到该账号的提交；组织仓库、collaborator 仓库、未绑定 GitHub 账号的邮箱提交不计入，合并提交也不计入。需要完整历史请用本地 `scan`。
+- 默认扫描账号名下的公开仓库，只统计 GitHub 能关联到该账号的非合并提交。加 `--include-contributed` 可一并查找向组织及其他用户的公开仓库提交的贡献。
 - 需要网络；默认最多拉 200 条提交详情，可用 `--max-commits` 调整。
 - 没有 token 时最多 30 条，且容易触发 GitHub API 限流；建议设置 `GITHUB_TOKEN` 或传 `--token`。
 - 公开仓库提交很多时，`GITHUB_TOKEN` 在 Actions 里通常只有 1,000 次/小时额度；可在
@@ -133,7 +133,8 @@ codeyear github Qiongkura --year 2026 --out ./codeyear-github
 
 **公开模式的数据边界**
 
-- 只统计账号名下的公开仓库，组织仓库、collaborator 仓库、私有仓库不包含；只算 GitHub 能关联到该账号的提交，merge 也不计。
+- `--include-contributed` 最多检查 1,000 条搜索结果，包含自有仓库的命中。搜索中断或结果不全时会显示警告。
+- 当 GitHub 暂时无法提供累计提交数时，卡片和海报用 `≥` 显示已知下限。出现数据完整性警告时，`--require-complete` 和 `--push-profile` 会中止更新。
 - 每条 commit 详情是 1 次 API 请求，`--max-commits` 是本次运行的硬上限，默认 200；Profile Action 模板设为 5,000。
 - Actions 内置 `GITHUB_TOKEN` 通常只有 1,000 次/小时/仓库；添加 `CODEYEAR_TOKEN`（PAT）后通常有 5,000 次/小时。
 - 缓存会复用已拉取的 commit 详情，所以日常增量更新很快；缓存上限为 5,000 条。
@@ -141,7 +142,7 @@ codeyear github Qiongkura --year 2026 --out ./codeyear-github
   Profile 模板默认 `TZ=Asia/Shanghai`，其他时区改这一行即可。
   也可以用 `--tz UTC+8` / `CODEYEAR_TZ=Asia/Shanghai` 显式指定；在线服务支持
   `/card.svg?...&tz=Asia/Shanghai`。
-- 超过 5,000 次/年、或需要统计组织/私有仓库时，用本地 `codeyear scan`，没有这些 API 上限。
+- 提交较多或需要统计私有仓库时，可以用本地 `codeyear scan` 避开这些 API 上限。
 
 ### 在线卡片服务
 
@@ -225,7 +226,7 @@ CodeYear 是给开发者做的「年度报告」。官方的 Wrapped 通常只�
 - 简介直接引用该仓库 README 的第一行
 
 **全部仓库索引**
-- 每个仓库的 README 一句话、技术栈、自有代码、最近提交、活跃状态
+- 每个仓库的 README 一句话、技术栈、筛选后的变更行数、最近提交、活跃状态
 - 可按主要语言筛选、按关键词搜索；没写 README 的会如实标注
 
 **数据分析**
@@ -235,8 +236,7 @@ CodeYear 是给开发者做的「年度报告」。官方的 Wrapped 通常只�
 - 增删比（含删除最多的仓库）、**编码会话**（间隔 ≤ 2 小时的提交算一次）
 - 仓库生命周期甘特图、**仓库墓园**（30 天没动）
 - 最常改的文件（完整路径）
-- 本地仓库考古：全历史提交总数、最早一次提交（码龄）、今年新开的仓库、版本 tag
-  （仓库口径，与只统计你本人的年度数字分开展示）
+- 本地仓库历史包含累计提交数、仓库最早提交、当期新开的仓库和版本标签
 - 同比去年：`--compare` 会多扫一年；封面显示摘要，数据分析区有 10 项指标对照和 12 个月双柱图
 
 **设计**
@@ -315,7 +315,7 @@ codeyear-2026.json          原始统计数据，方便二次开发
 # 私有项目：扫描本地代码，只写入 Profile 仓库（不联网）
 codeyear scan ~/code --year 2026 --profile-repo ~/Qiongkura
 
-# 确认后再提交并推送（联网）
+# 或在干净的 Profile 仓库中直接提交并推送（联网）
 codeyear scan ~/code --year 2026 --profile-repo ~/Qiongkura --push-profile
 
 # 跨年定时任务：当年还没有提交时沿用上一年的卡片
@@ -330,9 +330,9 @@ codeyear github Qiongkura --year 2026 --card-only \
 ```
 
 `--profile-repo` 要是本地 clone。默认只改本地文件；加 `--push-profile` 才会 commit/push，
-且只包含卡片 SVG 和 Profile README，报告和 JSON 不会上传。每次更新会写入
-`codeyear-2026-card-vN.svg` 并重写 README，同时清掉旧版本文件；跨年时也会把 README
-里上一年的引用替换成新一年的卡片。
+且只包含卡片 SVG 和 Profile README，报告和 JSON 不会上传。程序会沿用 HTML 或 Markdown 图片引用的本地目录，
+在卡片内容变化时写入 `codeyear-2026-card-vN.svg` 并清理被替换的旧卡片对。卡片内容相同也会检查并补齐缺失的 README 引用。
+在 GUI 中，取消生成会在当前步骤结束后生效，已经写出的报告文件会保留。开始更新 Profile 后，取消按钮会停用。
 
 推送前会联网核对当前分支对应的远端上游分支：本地 HEAD 必须与远端完全一致，
 否则拒绝修改 Profile 或提交，避免把已有未推送提交一起发出去；没有上游、远端分支
@@ -354,8 +354,7 @@ codeyear github Qiongkura --year 2026 --card-only \
 - 想统计所有人：加 `--all-authors`。
 - 想指定作者：加 `--author "you@example.com"`。
 - 同一项目的副本（相同 `remote` 或相同首个 commit）只保留提交最多的一份。
-- 「累计提交」与「最早提交」是仓库口径：按去重后的全部本地仓库统计，不按作者过滤；
-  年度提交数仍只统计你本人。
+- 「累计提交」统计当期有符合条件提交的去重仓库，在所选分支范围内沿用作者筛选。「最早提交」取这些仓库的起始提交日期。
 - 提交用了别的邮箱/名字时可能被过滤，可用 `--author` 或 `--all-authors` 覆盖。
 - 保留旧邮箱/旧名字：`--alias "old@example.com"`，可重复；这些提交仍算你本人。
 - 仓库里有 `.mailmap` 时会自动使用，把旧邮箱/名字映射到当前身份；不想用加 `--no-mailmap`。
@@ -433,7 +432,7 @@ theme / max_commits / open`。命令行显式参数优先于配置文件；文�
 - CLI `scan` 默认只在本地统计，不发网络请求；显式启用 `--push-profile` 例外。
 - GUI 默认联网检查更新；设置 `CODEYEAR_NO_UPDATE_CHECK=1` 可禁用自动检查。
 - `github` 公开模式、`serve` 在线服务和 `--push-profile` 是可选联网功能；推送会发送卡片和 Profile README，以及这些内容包含的数据。
-- 本地模式只读 `git log`、`git tag`、仓库根目录 README 的第一行和 `git remote`；不读取其它工作区文件。
+- 本地模式通过 `git log` 读取提交元数据，通过 `git diff-tree --numstat` 获取文件名和行数。扫描时会把提交元数据暂存到本机临时文件，读取后关闭并删除。报告还使用仓库的标签、远端地址、README 简介及 Git 作者映射。
 - 输出文件默认忽略在 `.gitignore` 里。
 - 本地报告页脚标注 `LOCAL ONLY · 数据未上传`；公开模式报告会标注公开数据来源。
 - 遇到 git 的 `dubious ownership`（常见于拷贝来的仓库），只对当前仓库做一次
@@ -442,27 +441,16 @@ theme / max_commits / open`。命令行显式参数优先于配置文件；文�
 ## 已知限制
 
 - 只统计 `--no-merges` 的提交；合并提交本身不计入。
-- 使用 author date（`%ad`），跨时区协作时以提交者本地时间为准。
+- 本地扫描使用 Git 作者日期（`%ad`），按作者记录的本地时间划分统计区间。
 - 二进制、图片、锁文件和构建产物不参与语言/文件统计。
 - 同一个 commit 出现在多个仓库时只计一次。
-- “自有代码”按非空行统计，已排除第三方库、生成工程与模型目录；不同项目的口径
-  在报告「关于本报告」里也会写明。
+- 仓库表中的变更行数是本期可识别且未被过滤的文件的新增行与删除行之和。同一行反复修改会多次计入。
 
 ## 工作原理
 
-对每个仓库执行一次：
-
-```text
-git log --since=2026-01-01 --until=2027-01-01 \
-  --pretty=format:%H%x1f%ad%x1f%aE%x1f%aN%x1f%s \
-  --numstat --no-renames --no-merges
-```
-
-然后：
-
-1. 按作者身份过滤，只保留你本人的提交；
-2. 按 commit hash 去重，按项目血统合并副本；
-3. 按天、小时、星期、季度、语言、文件聚合；
+1. 读取所选分支的提交元数据，以作者日期确定统计区间，按身份筛选并分批读取文件变更。
+2. 按 commit hash 去重，按项目血统合并副本。
+3. 按天、小时、星期、季度、语言、文件聚合。
 4. 生成纸面报告与海报。
 
 语言根据扩展名映射；锁文件、构建产物、图片和二进制会被过滤掉，

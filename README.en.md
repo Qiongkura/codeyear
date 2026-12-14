@@ -118,7 +118,7 @@ codeyear github Qiongkura --year 2026 --out ./codeyear-github
 ```
 
 - Reads public repositories only; private repositories are never touched.
-- **Scope:** only public repositories owned by the account (`type=owner`) and commits GitHub can associate with that login. Organization/collaborator repositories and commits from unlinked emails are not counted, and merge commits are excluded. Use local `scan` for the full history.
+- By default, CodeYear counts non-merge commits that GitHub attributes to this account in its own public repositories. Add `--include-contributed` to search public repositories owned by other people and organizations as well.
 - Requires network access; fetches up to 200 commit details by default (`--max-commits`).
 - Without a token it is capped at 30 commits and is easy to rate-limit; set `GITHUB_TOKEN` or pass `--token`.
 - For accounts with many public commits, `GITHUB_TOKEN` in Actions is usually limited to
@@ -134,7 +134,8 @@ codeyear github Qiongkura --year 2026 --out ./codeyear-github
 
 **Data limits in public mode**
 
-- Only public repositories owned by the account are scanned; organization, collaborator, and private repositories are excluded. Only commits GitHub can associate with the login count, and merges are skipped.
+- `--include-contributed` checks up to 1,000 search hits, including hits in your own repositories. CodeYear warns if the search fails or returns partial results.
+- If GitHub cannot supply all-time counts, cards and posters show the known lower bound with `≥`. Data completeness warnings stop `--require-complete` and `--push-profile`.
 - Each commit detail is one API request. `--max-commits` is a hard cap for that run (default 200; the profile Action template uses 5,000).
 - The built-in `GITHUB_TOKEN` in Actions is usually limited to 1,000 requests/hour/repository; a `CODEYEAR_TOKEN` (PAT) usually gets 5,000/hour.
 - Cached commit details are reused, so daily incremental updates are fast; the cache holds up to 5,000 details.
@@ -142,7 +143,7 @@ codeyear github Qiongkura --year 2026 --out ./codeyear-github
   statistics depend on `TZ`. The profile template defaults to `TZ=Asia/Shanghai`; change it for your timezone.
   You can also pass `--tz UTC+8` / `CODEYEAR_TZ=Asia/Shanghai`; the public service accepts
   `/card.svg?...&tz=Asia/Shanghai`.
-- For more than 5,000 commits/year, or when you need organization/private repositories, use local `codeyear scan`, which has no such API limits.
+- For large histories or private repositories, use local `codeyear scan` to avoid API limits.
 
 ### Online card service
 
@@ -226,7 +227,7 @@ By default it counts only commits authored by you (matching git `user.name` / `u
 - Description taken from the first line of the repository README
 
 **Full repository index**
-- One-line README summary, stack, own code, latest commit, activity status
+- One-line README summary, stack, filtered lines changed, latest commit, activity status
 - Filter by main language and search by keyword; repositories without a README are marked honestly
 
 **Data analysis**
@@ -236,7 +237,7 @@ By default it counts only commits authored by you (matching git `user.name` / `u
 - Add/delete ratio (including the repo with the most deletions), **coding sessions** (commits within 2 hours count as one)
 - Repository lifecycle Gantt chart, **repo graveyard** (untouched for 30 days)
 - Most-edited files (full paths)
-- Local repository archaeology: all-time commits, first commit (code age), repositories started this year, version tags (repository scope, shown separately from your personal yearly numbers)
+- Local history includes all-time commits, the earliest root commit, new repositories and version tags.
 - Year-over-year: `--compare` scans the previous year; the cover shows a summary, and the data section has a 10-metric table plus a 12-month grouped bar chart
 
 **Design**
@@ -308,7 +309,7 @@ If you have a local clone of your profile repo:
 # Local only — no network
 codeyear scan ~/code --year 2026 --profile-repo ~/Qiongkura
 
-# Commit and push after reviewing (network)
+# Alternatively, commit and push from a clean profile repository (network)
 codeyear scan ~/code --year 2026 --profile-repo ~/Qiongkura --push-profile
 
 # Cross-year task: keep last year's card until the new year has commits
@@ -317,8 +318,8 @@ codeyear scan ~/code --year 2026 --profile-repo ~/Qiongkura --push-profile --fal
 
 `--profile-repo` must be a local clone. Without `--push-profile`, only local files change.
 With it, only the card SVGs and profile README are committed; the report and JSON stay local.
-Each update writes `codeyear-2026-card-vN.svg`, rewrites the README, and removes older
-versions; a new year also replaces the previous year's README reference.
+CodeYear keeps the local directory from an HTML or Markdown image reference. When card content changes, it writes `codeyear-2026-card-vN.svg` and removes the pair it replaced. It also repairs missing README references when the card content is unchanged.
+In the GUI, cancellation takes effect after the current step finishes. Files already written remain in the output directory. Cancel is disabled once the profile update starts.
 
 For private repositories, schedule it with Task Scheduler, cron, or a self-hosted runner:
 [scheduled private cards](docs/schedule.md).
@@ -334,7 +335,7 @@ For private repositories, schedule it with Task Scheduler, cron, or a self-hoste
 - To count everyone: add `--all-authors`.
 - To pick an author explicitly: add `--author "you@example.com"`.
 - Copies of the same project (same `remote` or same first commit) keep only the copy with the most commits.
-- "All-time commits" and "first commit" use repository scope: every local repository after deduplication, without author filtering. Yearly commit counts still include only your own commits.
+- All-time totals apply the selected author and branch filters to deduplicated repositories with matching commits in the report period. The earliest commit date comes from their root commits.
 - Commits made with another email/name may be filtered out; use `--author` or `--all-authors` to override.
 - Keep old identities: `--alias "old@example.com"` (repeatable); those commits still count as yours.
 - Repositories with a `.mailmap` are mapped automatically; use `--no-mailmap` to ignore it.
@@ -419,7 +420,7 @@ turns off comparison even if the configuration says otherwise.
 - The GUI checks for updates online at startup; set `CODEYEAR_NO_UPDATE_CHECK=1` to disable the automatic check.
 - `github`, `serve`, and `--push-profile` are optional network features. Pushing sends the card and profile README, including the data they contain.
 - Before pushing, the local HEAD must match the remote upstream, the index must be clean, and the README and card files must have no uncommitted changes. Public-data warnings cancel `--push-profile`; `github --require-complete` also fails on warnings for separate automation.
-- The local mode reads only `git log`, `git tag`, the first line of each repository README, and `git remote`; no other workspace files.
+- Local scans read commit metadata with `git log` and file names and line counts with `git diff-tree --numstat`. CodeYear stores metadata in a local temporary file and deletes it after reading. Reports also use tags, remote URLs, README summaries and Git author mappings.
 - Output files are ignored by `.gitignore` by default.
 - Local reports say `LOCAL ONLY · no data uploaded` in the footer; public-mode reports label their public data source.
 - On git's `dubious ownership` error (common with copied repositories), it retries with `safe.directory` for that repository only; your global git config is never changed.
@@ -427,24 +428,14 @@ turns off comparison even if the configuration says otherwise.
 ## Known limitations
 
 - Merge commits are excluded (`--no-merges`).
-- Uses author date (`%ad`); in cross-timezone teams, the committer's local time wins.
+- Local scans use the Git author date (`%ad`) in the author's recorded time zone.
 - Binaries, images, lockfiles, and build artifacts are excluded from language/file statistics.
 - A commit that appears in multiple repositories is counted once.
-- "Own code" counts non-empty lines and excludes third-party libraries, generated projects, and model directories; the report's "About this report" section states the exact scope for each project.
+- Filtered lines changed count additions and deletions in recognized files after exclusions. Editing the same line repeatedly counts each change.
 
 ## How it works
 
-For each repository:
-
-```text
-git log --since=2026-01-01 --until=2027-01-01 \
-  --pretty=format:%H%x1f%ad%x1f%aE%x1f%aN%x1f%s \
-  --numstat --no-renames --no-merges
-```
-
-Then:
-
-1. Filter by author identity and keep only your commits.
+1. Read commit metadata for the selected branches, filter by author date and identity, and fetch file changes in batches.
 2. Deduplicate by commit hash and merge copies by project lineage.
 3. Aggregate by day, hour, weekday, quarter, language, and file.
 4. Render the paper report, poster, long image, and profile card.

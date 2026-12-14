@@ -8,10 +8,12 @@ repositories through the GitHub REST API.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,7 +25,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import i18n
 from .languages import language_for
-from .runner import render, report_path
+from .runner import check_cancelled, render, report_path
 from .scanner import Commit, FileChange, RepoResult
 from .stats import ReportStats, build_stats, fmt_human, fmt_int
 
@@ -31,12 +33,14 @@ API = "https://api.github.com"
 DETAIL_WORKERS = 8
 CACHE_VERSION = 1
 CACHE_MAX = 5000
+_API_ERRORS = (RuntimeError, OSError, ValueError, http.client.HTTPException)
 
 
 class _IncompleteList(list):
-    """List result carrying an API pagination-cap marker."""
+    """Items received from GitHub, with an explicit partial-result marker."""
 
     truncated: bool = False
+    error: str | None = None
 
 
 def default_cache_dir() -> Path:
@@ -184,8 +188,10 @@ class GitHubAPI:
     def __init__(self, token: str | None = None) -> None:
         self.token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         self.remaining: int | None = None
+        self.cancel_event: threading.Event | None = None
 
     def get(self, path: str, params: dict | None = None):
+        check_cancelled(self.cancel_event)
         url = API + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -413,18 +419,30 @@ def _commits(
     return commits
 
 
-def _total_commits(api: GitHubAPI, full: str, username: str) -> int:
+def _total_commits(api: GitHubAPI, full: str, username: str) -> int | None:
+    """Return None if GitHub has not produced a count for this contributor."""
     for attempt in range(2):
         data = api.get(f"/repos/{full}/stats/contributors")
         if isinstance(data, list):
             for contributor in data:
-                author = contributor.get("author") or {}
-                if (author.get("login") or "").lower() == username.lower():
-                    return sum(int(week.get("c", 0)) for week in contributor.get("weeks", []))
-            return 0
+                author = contributor.get("author") if isinstance(contributor, dict) else None
+                login = author.get("login") if isinstance(author, dict) else None
+                if not isinstance(login, str) or login.lower() != username.lower():
+                    continue
+                if isinstance(contributor.get("total"), int):
+                    return contributor["total"]
+                weeks = contributor.get("weeks")
+                if isinstance(weeks, list) and weeks and all(
+                    isinstance(week, dict) and isinstance(week.get("c"), int)
+                    for week in weeks
+                ):
+                    return sum(week["c"] for week in weeks)
+                return None
+            return None
+        # A 202 response means that the statistics are still being prepared.
         if attempt == 0:
             time.sleep(0.35)
-    return 0
+    return None
 
 
 def _contributed_repos(
@@ -432,40 +450,72 @@ def _contributed_repos(
     login: str,
     year: int,
     include_forks: bool,
-) -> list[dict]:
+    *,
+    tz: str | tzinfo | None = None,
+) -> _IncompleteList:
     """Public repos the user committed to but does not own.
 
     One search request (plus pagination) finds commits authored by *login* in
     a year; the returned ``repository`` objects are merged into the scan set,
     so PRs merged into an org or another project count too.
     """
-    found: dict[str, dict] = {}
-    query = f"author:{login} author-date:{year}-01-01..{year}-12-31"
-    for page in range(1, 4):
+    # Search all UTC dates touched by the local year. _commits() enforces
+    # the exact local boundaries when it fetches each discovered repository.
+    zone = _parse_tz(tz)
+    start = datetime(year, 1, 1, tzinfo=zone).astimezone(timezone.utc)
+    end = datetime(year + 1, 1, 1, tzinfo=zone).astimezone(timezone.utc) - timedelta(seconds=1)
+    query = f"author:{login} author-date:{start:%Y-%m-%d}..{end:%Y-%m-%d}"
+    repos = _IncompleteList()
+    found: set[str] = set()
+    received = 0
+    expected = None
+    # Commit search exposes at most 1,000 hits. Count raw hits before
+    # filtering owned repos or deduplicating multiple commits in one repo.
+    for page in range(1, 11):
         try:
             data = api.get("/search/commits", {
                 "q": query, "per_page": 100, "page": page,
             })
-        except Exception:
+        except _API_ERRORS as exc:
+            repos.truncated = True
+            repos.error = str(exc)
             break
-        items = (data or {}).get("items") or []
-        if not items:
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            repos.truncated = True
             break
+        if data.get("incomplete_results"):
+            repos.truncated = True
+        count = data.get("total_count")
+        if count is not None:
+            if (not isinstance(count, int) or count < 0
+                    or (expected is not None and count != expected)):
+                repos.truncated = True
+            else:
+                expected = count
+        items = data["items"]
+        received += len(items)
         for item in items:
-            repo = item.get("repository") or {}
-            full = repo.get("full_name")
-            if not full or full in found or repo.get("private"):
+            repo = item.get("repository") if isinstance(item, dict) else None
+            full = repo.get("full_name") if isinstance(repo, dict) else None
+            if not isinstance(full, str) or "/" not in full:
+                repos.truncated = True
+                continue
+            if full in found or repo.get("private"):
                 continue
             if repo.get("fork") and not include_forks:
                 continue
-            if (repo.get("owner") or {}).get("login", "").lower() == login.lower():
+            if full.partition("/")[0].lower() == login.lower():
                 # Already covered by /users/{login}/repos.
                 continue
-            repo["_contributed_only"] = True
-            found[full] = repo
-        if len(items) < 100:
+            found.add(full)
+            repos.append({**repo, "_contributed_only": True})
+        if len(items) < 100 or (expected is not None and received >= expected):
             break
-    return list(found.values())
+    else:
+        repos.truncated = True
+    if expected is not None and received != expected:
+        repos.truncated = True
+    return repos
 
 
 def fetch_stats(
@@ -479,8 +529,11 @@ def fetch_stats(
     cache_path: Path | None = None,
     tz: str | tzinfo | None = None,
     include_contributed: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[ReportStats, list[str], str]:
     api = GitHubAPI(token)
+    if cancel_event is not None:
+        api.cancel_event = cancel_event
     target_tz = _parse_tz(tz)
     cache = _load_cache(cache_path)
     if not api.token and max_commits > 30:
@@ -505,19 +558,19 @@ def fetch_stats(
         if not quiet:
             print(f"CodeYear · github.com/{login} · {year}", file=sys.stderr)
         repos = _repos(api, login, since, include_forks, tz=target_tz)
-        if include_contributed:
-            known = {r.get("full_name") for r in repos}
-            extra = [
-                r for r in _contributed_repos(api, login, year, include_forks)
-                if r.get("full_name") not in known
-            ]
-            repos.extend(extra)
+        warnings: list[str] = []
         if getattr(repos, "truncated", False):
-            warnings = [i18n.tr(
-                "公开仓库超过分页上限，统计可能不完整。"
-            )]
-        else:
-            warnings = []
+            warnings.append(i18n.tr("公开仓库超过分页上限，统计可能不完整。"))
+        if include_contributed:
+            extra = _contributed_repos(api, login, year, include_forks, tz=target_tz)
+            if extra.error:
+                warnings.append(i18n.tr("外部贡献搜索失败：{exc}", exc=extra.error))
+            elif extra.truncated:
+                warnings.append(i18n.tr(
+                    "外部贡献搜索结果不完整或超过 1,000 条上限。"
+                ))
+            known = {r.get("full_name") for r in repos}
+            repos.extend(r for r in extra if r.get("full_name") not in known)
     except RuntimeError as exc:
         raise RuntimeError(i18n.tr(
             "GitHub API 错误: {exc}", exc=exc,
@@ -564,31 +617,40 @@ def fetch_stats(
             tags_in_year=0,
         ))
 
+    check_cancelled(cancel_event)
+    total_incomplete = False
     if results:
-        def _fetch_repo_total(res: RepoResult) -> tuple[int, str | None]:
+        def _fetch_repo_total(res: RepoResult) -> tuple[int | None, str | None]:
             try:
                 return _total_commits(api, res.name, login), None
-            except RuntimeError as exc:
-                return 0, str(exc)
+            except _API_ERRORS as exc:
+                return None, str(exc)
 
         with ThreadPoolExecutor(
             max_workers=min(len(results), DETAIL_WORKERS)
         ) as pool:
             totals = list(pool.map(_fetch_repo_total, results))
         for res, (repo_total, err) in zip(results, totals):
-            if err:
-                warnings.append(err)
-            res.total_commits = repo_total or len(res.commits)
+            if repo_total is None or repo_total < len(res.commits):
+                # The fetched commits give us a lower bound, never an exact
+                # substitute for missing or stale all-time statistics.
+                total_incomplete = True
+                warning = i18n.tr(
+                    "{repo} 的累计提交数暂不可用，已按本次获取的 {count} 次提交计入下限。",
+                    repo=res.name, count=len(res.commits),
+                )
+                warnings.append(f"{warning} ({err})" if err else warning)
+            else:
+                res.total_commits = repo_total
 
+    check_cancelled(cancel_event)
+    _save_cache(cache_path, cache)
     if not results:
-        _save_cache(cache_path, cache)
         if warnings:
             raise RuntimeError(warnings[-1])
         raise NoPublicCommitsError(i18n.tr(
             "{login} 在 {year} 年没有找到公开提交。", login=login, year=year,
         ))
-
-    _save_cache(cache_path, cache)
 
     stats = build_stats(
         year=year,
@@ -597,6 +659,7 @@ def fetch_stats(
         warnings=warnings,
         identity=(login, display_name),
     )
+    stats.total_commits_incomplete = total_incomplete
     if stats.commit_count == 0:
         if warnings:
             raise RuntimeError(warnings[-1])
@@ -651,7 +714,7 @@ def run(
                 include_contributed=include_contributed,
             )
         else:
-            if (fallback_previous and not stats.commit_count
+            if (fallback_previous and not warnings and not stats.commit_count
                     and year == datetime.now().year):
                 previous, prev_warnings, login = fetch_stats(
                     username, year - 1, token=token, max_commits=max_commits,

@@ -21,6 +21,7 @@ from .config import load as load_config
 from .config import save as save_config
 from .runner import (
     DEFAULT_JOBS,
+    check_cancelled,
     detect_identity,
     discover,
     render,
@@ -487,6 +488,7 @@ class App:
         """Refresh the repo count in the background after a folder change."""
         if self.busy:
             return
+        self._count_gen += 1
         if not self.roots:
             self.count_label.configure(text="")
             return
@@ -498,7 +500,6 @@ class App:
             item.strip() for item in self.exclude_var.get().split(",")
             if item.strip()
         ]
-        self._count_gen += 1
         generation = self._count_gen
         self.count_label.configure(text=i18n.tr("正在检查…"))
         threading.Thread(
@@ -600,7 +601,7 @@ class App:
                 generation,
             ))
         except Exception as exc:  # pragma: no cover - UI path
-            self.queue.put(("error", str(exc)))
+            self.queue.put(("count_error", str(exc), generation))
 
     def _choose_output(self) -> None:
         path = filedialog.askdirectory(
@@ -695,8 +696,8 @@ class App:
         profile_repo = self.profile_var.get().strip() or None
         push_profile = bool(self.push_profile_var.get())
 
-        self._set_busy(True)
         self.cancel_event = threading.Event()
+        self._set_busy(True)
         self.written = []
         self.html_path = None
         self.progress.configure(value=0, maximum=1)
@@ -710,14 +711,16 @@ class App:
             target=self._work,
             args=(list(self.roots), depth, year, out_dir, identity,
                   jobs, compare, aliases, all_branches, rolling, excludes,
-                  github_user, profile_repo, push_profile),
+                  github_user, profile_repo, push_profile, self.theme_var.get()),
             daemon=True,
         ).start()
 
     def _work(self, roots, depth, year, out_dir, identity, jobs, compare,
               aliases, all_branches, rolling=False, excludes=None,
-              github_user="", profile_repo=None, push_profile=False) -> None:
+              github_user="", profile_repo=None, push_profile=False, theme=None) -> None:
+        cancel = self.cancel_event
         try:
+            check_cancelled(cancel)
             if github_user:
                 from .github_public import default_cache_dir, fetch_stats
 
@@ -730,9 +733,11 @@ class App:
                     quiet=True,
                     cache_path=cache_path,
                     tz=self.cfg.get("tz"),
+                    cancel_event=cancel,
                 )
             else:
                 repos = discover(roots, depth, exclude=excludes)
+                check_cancelled(cancel)
                 if not repos:
                     raise RuntimeError(i18n.tr("没有找到 git 仓库。"))
                 self.queue.put(("count", len(repos)))
@@ -748,37 +753,61 @@ class App:
                     use_mailmap=not bool(self.cfg.get("no_mailmap", False)),
                     all_branches=all_branches,
                     rolling=rolling,
-                    cancel_event=self.cancel_event,
+                    cancel_event=cancel,
                 )
+                check_cancelled(cancel)
                 if stats.commit_count == 0:
                     raise RuntimeError(i18n.tr(
                         "{year} 年没有找到提交。", year=year,
                     ))
+            check_cancelled(cancel)
             if github_user and profile_repo and push_profile and warnings:
                 raise RuntimeError(
                     i18n.tr("公开统计可能不完整：") + "\n"
                     + "\n".join(warnings) + "\n"
                     + i18n.tr("已取消推送 Profile；请先处理上述警告。")
                 )
-            theme = self.theme_var.get() or str(self.cfg.get("theme", "paper"))
             written = render(
                 stats, out_dir,
-                card_theme=theme,
-                lang=i18n.get_lang(),
+                card_theme=theme or str(self.cfg.get("theme", "paper")),
+                lang=i18n.get_lang(), cancel_event=cancel,
             )
-            if profile_repo:
-                from .profile import update_profile
+            check_cancelled(cancel)
+            self.queue.put(("generated", stats, written, warnings, out_dir,
+                            profile_repo, push_profile))
+        except Exception as exc:  # pragma: no cover - UI path
+            message = i18n.tr("已取消。") if cancel and cancel.is_set() else str(exc)
+            self.queue.put(("error", message))
 
-                cards = dict(written)
-                if i18n.get_lang() == "en":
-                    light, dark = cards.get("CARD-EN"), cards.get("CARD-DARK-EN")
-                else:
-                    light, dark = cards.get("CARD"), cards.get("CARD-DARK")
-                if light and dark:
-                    repo_p, _changed, _pushed = update_profile(
-                        profile_repo, stats.year, light, dark, push=push_profile,
-                    )
-                    written.append(("PROFILE", repo_p))
+    def _on_generated(self, stats, written, warnings, out_dir, profile_repo, push) -> None:
+        # Start the irreversible step on the UI thread so a Cancel click
+        # cannot race the transition from rendering to profile updates.
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            self._fail(i18n.tr("已取消。"))
+            return
+        if not profile_repo:
+            self._finish(stats, written, warnings, out_dir)
+            return
+        self.cancel_event = None
+        self.start_btn.configure(state="disabled")
+        self.status.configure(text=i18n.tr("正在更新 Profile…"))
+        threading.Thread(
+            target=self._profile_work,
+            args=(stats, written, warnings, out_dir, profile_repo, push),
+            daemon=True,
+        ).start()
+
+    def _profile_work(self, stats, written, warnings, out_dir, profile_repo, push) -> None:
+        try:
+            from .profile import update_profile
+
+            cards = dict(written)
+            suffix = "-EN" if i18n.get_lang() == "en" else ""
+            repo_p, _changed, _pushed = update_profile(
+                profile_repo, stats.year, cards["CARD" + suffix],
+                cards["CARD-DARK" + suffix], push=push,
+            )
+            written.append(("PROFILE", repo_p))
             self.queue.put(("done", stats, written, warnings, out_dir))
         except Exception as exc:  # pragma: no cover - UI path
             self.queue.put(("error", str(exc)))
@@ -793,6 +822,10 @@ class App:
                     self.status.configure(text=i18n.tr(
                         "找到 {count} 个仓库，开始扫描…", count=count,
                     ))
+                elif kind == "count_error":
+                    # A directory count is independent of a running scan.
+                    if event[2] == self._count_gen:
+                        self.count_label.configure(text=event[1])
                 elif kind == "checked":
                     if len(event) > 2 and event[2] != self._count_gen:
                         # A newer folder change already superseded this count.
@@ -804,6 +837,8 @@ class App:
                     _, done, total, name = event
                     self.progress.configure(maximum=max(total, 1), value=done)
                     self.status.configure(text=f"{done}/{total} · {name}")
+                elif kind == "generated":
+                    self._on_generated(*event[1:])
                 elif kind == "done":
                     _, stats, written, warnings, out_dir = event
                     self._finish(stats, written, warnings, out_dir)
@@ -854,8 +889,9 @@ class App:
         messagebox.showerror(i18n.tr("生成失败"), message)
 
     def _cancel(self) -> None:
-        if self.cancel_event is not None:
-            self.cancel_event.set()
+        if self.cancel_event is None:
+            return
+        self.cancel_event.set()
         self.status.configure(text=i18n.tr("正在取消…"))
         self.start_btn.configure(state="disabled")
 
@@ -863,10 +899,12 @@ class App:
         self.busy = busy
         state = "disabled" if busy else "normal"
         if hasattr(self, "start_btn"):
-            if busy:
+            if busy and self.cancel_event is not None:
                 self.start_btn.configure(
                     state="normal", text=i18n.tr("取消"), command=self._cancel,
                 )
+            elif busy:
+                self.start_btn.configure(state="disabled")
             else:
                 self.start_btn.configure(
                     state="normal", text=i18n.tr("开始生成"),
@@ -904,7 +942,7 @@ class App:
                     text=i18n.tr("发现新版 v{version}", version=info["latest"]),
                     style="Accent.TButton",
                 )
-            if manual:
+            if manual and not self.busy:
                 self._prompt_and_update(info)
             return
         if manual:

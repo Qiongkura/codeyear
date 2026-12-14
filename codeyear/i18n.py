@@ -169,6 +169,13 @@ EN = {
         "Reached the --max-commits limit ({limit})",
     "{repo} 的提交数据可能不完整（分页、数量上限或详情缺失）。":
         "Commit data for {repo} may be incomplete (pagination, limit, or missing details).",
+    "公开仓库超过分页上限，统计可能不完整。":
+        "The public repository list exceeded the page limit. Statistics may be incomplete.",
+    "外部贡献搜索失败：{exc}": "External contribution search failed: {exc}",
+    "外部贡献搜索结果不完整或超过 1,000 条上限。":
+        "External contribution search returned partial results or exceeded 1,000 hits.",
+    "{repo} 的累计提交数暂不可用，已按本次获取的 {count} 次提交计入下限。":
+        "All-time count unavailable for {repo}. The {count} fetched commits are a lower bound.",
     "GitHub API 额度不足，请使用更高额度的 token（如 CODEYEAR_TOKEN）后重试。":
         "GitHub API quota exhausted; use a higher-limit token "
         "(e.g. CODEYEAR_TOKEN) and retry.",
@@ -280,6 +287,7 @@ EN = {
     "推送": "Push",
     "选择 Profile 仓库目录": "Choose profile repository folder",
     "正在拉取公开 GitHub 数据…": "Fetching public GitHub data…",
+    "正在更新 Profile…": "Updating profile…",
     "公开统计有警告时退出，避免自动更新不完整的卡片":
         "Exit on public-data warnings to prevent incomplete automatic updates",
     "已取消自动更新；请先处理上述警告。":

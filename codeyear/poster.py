@@ -12,13 +12,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .stats import (
     ReportStats,
+    calendar_peak,
     date_window,
     fmt_int,
     fmt_signed_pair,
     language_breakdown,
     month_labels,
     parse_daily,
-    peak_month,
     window_days,
     window_months,
 )
@@ -75,10 +75,6 @@ _FONT_CACHE: dict[tuple[int, str], ImageFont.FreeTypeFont] = {}
 # Thread-local language state keeps the drawing helpers readable while
 # remaining safe for concurrent multi-thread rendering.
 _STATE = threading.local()
-_MONTHS = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-]
 
 
 def _get_lang() -> str:
@@ -325,7 +321,7 @@ def _stats(draw: ImageDraw.ImageDraw, stats: ReportStats) -> None:
             _signed(stats.insertions, stats.deletions),
             f"{stats.active_days / window_days(stats):.0%} of the year",
             f"{stats.current_streak}-day current streak",
-            "all-time",
+            "lower bound" if stats.total_commits_incomplete else "all-time",
         ]
     else:
         labels = ["COMMITS / 提交", "LINES / 行变更", "ACTIVE / 活跃天",
@@ -335,14 +331,14 @@ def _stats(draw: ImageDraw.ImageDraw, stats: ReportStats) -> None:
             _signed(stats.insertions, stats.deletions),
             f"占全年 {stats.active_days / window_days(stats):.0%}",
             f"当前 {stats.current_streak} 天",
-            "仓库全历史",
+            "累计下限" if stats.total_commits_incomplete else "仓库全历史",
         ]
     values = [
         f"{stats.commit_count:,}",
         _big(stats.lines_changed),
         str(stats.active_days),
         str(stats.longest_streak),
-        f"{stats.total_commits:,}",
+        stats.formatted_total_commits,
     ]
     col_w = (W - 2 * M) / 5
     for i, (label, value, sub) in enumerate(zip(labels, values, subs)):
@@ -361,10 +357,11 @@ def _monthly(draw: ImageDraw.ImageDraw, stats: ReportStats) -> None:
     _label(draw, (M, 612), "MONTHLY RHYTHM")
     max_v = max(stats.monthly) or 1
     labels = month_labels(stats)
-    _peak_idx, peak = peak_month(stats)
+    peak = calendar_peak(stats)
+    peak_label = peak.label(_get_lang(), include_year=stats.rolling)
     _draw_text(draw, (W - M, 612), _t(
-        f"峰值 {peak:02d} 月 · {max_v} 次",
-        f"Peak {_MONTHS[peak - 1]} · {max_v}",
+        f"峰值 {peak_label} · {peak.count} 次",
+        f"Peak {peak_label} · {peak.count}",
     ), _font(11, "mono"), ACCENT, anchor="ra", cjk_font=_font(11, "sans"))
 
     baseline = 758
@@ -375,7 +372,7 @@ def _monthly(draw: ImageDraw.ImageDraw, stats: ReportStats) -> None:
         x = M + i * (bar_w + gap)
         h = max(int(value / max_v * max_h), 2)
         draw.rectangle((x, baseline - h, x + bar_w, baseline),
-                       fill=ACCENT if value == max_v and value > 0 else INK)
+                       fill=ACCENT if i == peak.slot else INK)
     draw.line((M, baseline, W - M, baseline), fill=INK, width=1)
     for i, label in enumerate(labels):
         cx = M + i * (bar_w + gap) + bar_w / 2
@@ -623,7 +620,7 @@ def _long_header(draw: ImageDraw.ImageDraw, stats: ReportStats, y: int) -> int:
                 _signed(stats.insertions, stats.deletions),
                 f"{stats.active_days / window_days(stats):.0%} of the year",
                 f"{stats.current_streak}-day current streak",
-                "all-time"]
+                "lower bound" if stats.total_commits_incomplete else "all-time"]
     else:
         labels = ["COMMITS / 提交", "LINES / 行变更", "ACTIVE / 活跃天",
                   "STREAK / 最长连续", "TOTAL / 累计"]
@@ -631,10 +628,10 @@ def _long_header(draw: ImageDraw.ImageDraw, stats: ReportStats, y: int) -> int:
                 _signed(stats.insertions, stats.deletions),
                 f"占全年 {stats.active_days / window_days(stats):.0%}",
                 f"当前 {stats.current_streak} 天",
-                "仓库全历史"]
+                "累计下限" if stats.total_commits_incomplete else "仓库全历史"]
     values = [f"{stats.commit_count:,}", _big(stats.lines_changed),
               str(stats.active_days), str(stats.longest_streak),
-              f"{stats.total_commits:,}"]
+              stats.formatted_total_commits]
     col_w = (W - 2 * M) / 5
     for i, (label, value, sub) in enumerate(zip(labels, values, subs)):
         x = int(M + i * col_w)
@@ -700,10 +697,11 @@ def _long_monthly(draw: ImageDraw.ImageDraw, stats: ReportStats, y: int) -> int:
     y0 = _long_title(draw, y, "02", "月度节奏", "MONTHLY RHYTHM")
     max_v = max(stats.monthly) or 1
     labels = month_labels(stats)
-    _peak_idx, peak = peak_month(stats)
+    peak = calendar_peak(stats)
+    peak_label = peak.label(_get_lang(), include_year=stats.rolling)
     _draw_text(draw, (W - M, y0), _t(
-        f"峰值 {peak:02d} 月 · {max_v} 次",
-        f"Peak {_MONTHS[peak - 1]} · {max_v}",
+        f"峰值 {peak_label} · {peak.count} 次",
+        f"Peak {peak_label} · {peak.count}",
     ), _font(10, "mono"), ACCENT, anchor="ra", cjk_font=_font(10, "sans"))
     baseline = y0 + 128
     max_h = 92
@@ -713,7 +711,7 @@ def _long_monthly(draw: ImageDraw.ImageDraw, stats: ReportStats, y: int) -> int:
         x = M + i * (bar_w + gap)
         h = max(int(value / max_v * max_h), 2)
         draw.rectangle((x, baseline - h, x + bar_w, baseline),
-                       fill=ACCENT if value == max_v and value > 0 else INK)
+                       fill=ACCENT if i == peak.slot else INK)
     draw.line((M, baseline, W - M, baseline), fill=INK, width=1)
     for i, label in enumerate(labels):
         cx = M + i * (bar_w + gap) + bar_w / 2
@@ -789,7 +787,7 @@ def _long_lang_files(draw: ImageDraw.ImageDraw, stats: ReportStats, y: int) -> i
         w = int(bar_w * value / total)
         draw.rectangle((x, y0 + 20, x + w, y0 + 34), fill=palette[i % len(palette)])
         x += w
-    if x < M + bar_w:
+    if rows and x < M + bar_w:
         draw.rectangle((x, y0 + 20, M + bar_w, y0 + 34),
                        fill=palette[len(rows) % len(palette)])
     for i, (name, value) in enumerate(rows):
@@ -804,7 +802,10 @@ def _long_lang_files(draw: ImageDraw.ImageDraw, stats: ReportStats, y: int) -> i
     xr = 620
     draw.text((xr, y0), "MOST EDITED FILES", font=_font(9, "mono"), fill=MUTED)
     files = stats.top_files[:5]
-    max_v = max((v for _, v in files), default=1)
+    if not files:
+        _draw_text(draw, (xr, y0 + 22), _t("暂无数据", "No data"),
+                   _font(10, "sans"), MUTED)
+    max_v = max((v for _, v in files), default=0) or 1
     for i, (path, lines) in enumerate(files):
         yy = y0 + 22 + i * 28
         _draw_text(draw, (xr, yy), f"{i + 1:02d}", _font(8, "mono"), ACCENT)

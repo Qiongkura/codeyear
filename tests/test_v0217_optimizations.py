@@ -63,7 +63,7 @@ def test_scan_repo_skips_metadata_for_repo_without_commits(tmp_path, monkeypatch
     _init_repo(repo)
     # A repo with no commits in the requested year at all.
     calls = []
-    for name in ("_git_remote", "_git_root_info", "_git_total_commits",
+    for name in ("_git_remote", "_git_root_info", "_load_changes",
                  "_git_tags_in_year"):
         monkeypatch.setattr(
             scanner, name,
@@ -83,7 +83,7 @@ def test_scan_repo_skips_metadata_when_only_others_committed(tmp_path, monkeypat
     _commit(repo, "a.py", "feat: upstream work", "2026-02-01T10:00:00", env)
 
     calls = []
-    for name in ("_git_remote", "_git_root_info", "_git_total_commits",
+    for name in ("_git_remote", "_git_root_info", "_load_changes",
                  "_git_tags_in_year"):
         monkeypatch.setattr(
             scanner, name,

@@ -8,9 +8,12 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import BinaryIO, Callable
 
 from .languages import language_for, normalize_path
 
@@ -25,9 +28,8 @@ SKIP_DIRS: set[str] = {
     "codeyear-output", ".testrepo",
 }
 
-# A single repo with an enormous history can make one ``git log`` very slow.
-# This caps output per repo; it is far above a normal personal year.
-MAX_COMMITS_PER_REPO = 50_000
+# Limit the size of each diff-tree response, never the history we examine.
+MAX_COMMITS_PER_REPO = 1_000
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
@@ -66,6 +68,7 @@ class RepoResult:
     root_dt: datetime | None = None
     total_commits: int = 0
     tags_in_year: int = 0
+    previous_tags_in_year: int = 0
 
 
 def find_repos(root: Path, max_depth: int = 6) -> list[Path]:
@@ -122,59 +125,105 @@ def _parse_int(value: str) -> int:
         return 0
 
 
-def _build_log_cmd(
-    repo_path: Path,
-    year: int,
-    author: str | None,
-    *,
-    since_year: int | None = None,
-    since_dt: datetime | None = None,
-    until_dt: datetime | None = None,
-    trust_repo: bool,
-    use_mailmap: bool = True,
-    all_branches: bool = False,
+def _history_args(
+    author: str | None, use_mailmap: bool, all_branches: bool
 ) -> list[str]:
-    start_year = since_year if since_year is not None else year
-    since_s = (
-        since_dt.strftime("%Y-%m-%dT%H:%M:%S")
-        if since_dt is not None
-        else f"{start_year}-01-01T00:00:00"
-    )
-    until_s = (
-        until_dt.strftime("%Y-%m-%dT%H:%M:%S")
-        if until_dt is not None
-        else f"{year + 1}-01-01T00:00:00"
-    )
-    cmd = ["git", "-c", "core.quotepath=false"]
-    if trust_repo:
-        # Some repos are copies/backups owned by another Windows account.
-        # Git refuses to read them unless the exact path is trusted. Scope the
-        # trust to this one repo instead of changing the user's global config.
-        cmd += ["-c", f"safe.directory={repo_path}"]
-    mailmap = use_mailmap and (repo_path / ".mailmap").exists()
-    name_fmt = "%aN" if mailmap else "%an"
-    email_fmt = "%aE" if mailmap else "%ae"
-    cmd += [
-        "-C", str(repo_path),
-        "log",
-        f"--since={since_s}",
-        f"--until={until_s}",
-        "--date=format:%Y-%m-%dT%H:%M:%S",
-        f"--pretty=format:%x1e%H%x1f%ad%x1f{email_fmt}%x1f{name_fmt}%x1f%s",
-        "--numstat",
-        "--no-renames",
-        "--no-merges",
-        f"--max-count={MAX_COMMITS_PER_REPO}",
+    # Git's --since / --until prune by committer date. A rebase can put that
+    # date in a different year, so only filter by the author's local %ad below.
+    email, name = ("%aE", "%aN") if use_mailmap else ("%ae", "%an")
+    args = [
+        "log", "--no-merges", "--no-patch", "--no-notes", "--no-show-signature",
+        "--no-color", "--no-decorate", "--encoding=UTF-8", "--date=format:%Y-%m-%dT%H:%M:%S",
+        f"--format=%H%x00%ad%x00{email}%x00{name}%x00%s",
+        "--use-mailmap" if use_mailmap else "--no-use-mailmap",
     ]
-    if all_branches:
-        cmd.append("--all")
     if author:
-        cmd.append(f"--author={author}")
-    if mailmap:
-        # Git's canonical identity mapping: old emails/names collapse into the
-        # current one without requiring --alias on every run.
-        cmd.append("--use-mailmap")
-    return cmd
+        args.append(f"--author={author}")
+    if all_branches:
+        # --all would also include stash internals and remote-tracking refs.
+        # Keep a detached HEAD too, and allow an unborn HEAD in an empty repo.
+        args.extend(["--branches", "--tags", "--ignore-missing", "HEAD", "--"])
+    return args
+
+
+def _read_history(
+    history: BinaryIO,
+    result: RepoResult,
+    start: str,
+    end: str,
+    identity: tuple[str, str] | None,
+    aliases: list[str] | None,
+    cancel_check: Callable[[], None] | None,
+) -> list[Commit]:
+    """Count lifetime commits and collect in-window commits in one pass."""
+    selected = []
+    for index, row in enumerate(history):
+        if cancel_check and index % 1024 == 0:
+            cancel_check()
+        fields = row.decode("utf-8", errors="replace").rstrip("\r\n").split("\0", 4)
+        if len(fields) != 5:
+            continue
+        sha, stamp, email, name, subject = fields
+        mine = matches_identity(email, name, identity, aliases)
+        if mine:
+            result.total_commits += 1
+        if not start <= stamp <= end:
+            continue
+        try:
+            dt = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        commit = Commit(
+            repo=result.name, hash=sha, dt=dt, subject=subject.strip(),
+            author_email=email.strip(), author_name=name.strip(),
+            added=0, deleted=0, files=0,
+        )
+        # Keep filtered authors' headers for the report's "filtered" count.
+        # Only commits that can enter the report need file-level diffs.
+        result.commits.append(commit)
+        if mine:
+            selected.append(commit)
+    return selected
+
+
+def _load_changes(
+    git: list[str], commits: list[Commit], deadline: float,
+    cancel_check: Callable[[], None] | None,
+) -> None:
+    """Batch exact hashes via stdin to avoid Windows command-line limits."""
+    command = [*git, "diff-tree", "--stdin", "--root", "-r", "--no-renames", "--numstat", "-z"]
+    for start in range(0, len(commits), MAX_COMMITS_PER_REPO):
+        if cancel_check:
+            cancel_check()
+        batch = {c.hash: c for c in commits[start:start + MAX_COMMITS_PER_REPO]}
+        proc = subprocess.run(
+            command,
+            input=("\n".join(batch) + "\n").encode("ascii"),
+            capture_output=True, creationflags=_NO_WINDOW,
+            check=True, timeout=deadline - time.monotonic(),
+        )
+        if cancel_check:
+            cancel_check()
+        current = None
+        for record in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+            if not record:
+                continue
+            if "\t" not in record:
+                current = batch.get(record)
+                continue
+            if current is None:
+                continue
+            added_s, deleted_s, raw_path = record.split("\t", 2)
+            added, deleted = _parse_int(added_s), _parse_int(deleted_s)
+            current.files += 1
+            current.added += added
+            current.deleted += deleted
+            path = normalize_path(raw_path)
+            lang = language_for(path)
+            if lang is not None:
+                current.changes.append(
+                    FileChange(path, lang, added + deleted, added, deleted)
+                )
 
 
 def _readme_line(repo_path: Path) -> str | None:
@@ -259,54 +308,6 @@ def _git_text(repo_path: Path, args: list[str], timeout: int = 30) -> str:
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return (proc.stdout or "").strip() if proc.returncode == 0 else ""
-
-
-def _author_args(authors: list[str] | None) -> list[str]:
-    """``git`` author filters for one or more identity strings.
-
-    Patterns are anchored so ``me@example.com`` does not also match
-    ``notme@example.com`` in the author line.
-    """
-    args: list[str] = []
-    for author in authors or []:
-        author = (author or "").strip()
-        if not author:
-            continue
-        if "@" in author:
-            pattern = f"<{re.escape(author.lower())}$"
-        else:
-            pattern = f"^{re.escape(author.lower())} <"
-        args += ["--regexp-ignore-case", f"--author={pattern}"]
-    return args
-
-
-def _git_total_commits(
-    repo_path: Path, authors: list[str] | None = None
-) -> int:
-    """All commits on HEAD — repository scope, not the filtered year scope.
-
-    With *authors* the count is restricted to those identities, so a fork of a
-    huge upstream project contributes only your own commits instead of all of
-    its history.
-    """
-    value = _git_text(
-        repo_path, [*("rev-list", "--count", "HEAD"), *_author_args(authors)]
-    )
-    try:
-        return int(value)
-    except ValueError:
-        return 0
-
-
-def _identity_strings(
-    identity: tuple[str, str] | None, aliases: list[str] | None
-) -> list[str]:
-    """Author strings for a lifetime count, or [] when everyone counts."""
-    if identity is None:
-        return []
-    email, name = identity
-    values = [email, name, *(aliases or [])]
-    return [value.strip() for value in values if (value or "").strip()]
 
 
 def matches_identity(
@@ -408,157 +409,84 @@ def scan_repo(
     since_year: int | None = None,
     since_dt: datetime | None = None,
     until_dt: datetime | None = None,
+    split_dt: datetime | None = None,
     author: str | None = None,
     timeout: int = 300,
     use_mailmap: bool = True,
     all_branches: bool = False,
     identity: tuple[str, str] | None = None,
     aliases: list[str] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> RepoResult:
+    """Collect author-local dates, with optional previous-period comparison."""
     start_year = since_year if since_year is not None else year
+    start = (since_dt.isoformat(timespec="seconds") if since_dt
+             else f"{start_year:04d}-01-01T00:00:00")
+    end = until_dt.isoformat(timespec="seconds") if until_dt else f"{year:04d}-12-31T23:59:59"
     name = _repo_name(repo_path, root)
     result = RepoResult(path=repo_path, name=name)
-
-    trust_repo = False
-    while True:
-        cmd = _build_log_cmd(
-            repo_path, year, author,
-            since_year=since_year,
-            since_dt=since_dt,
-            until_dt=until_dt,
-            trust_repo=trust_repo, use_mailmap=use_mailmap,
-            all_branches=all_branches,
-        )
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                creationflags=_NO_WINDOW,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-            )
-        except FileNotFoundError:
-            result.warning = "找不到 git 命令"
-            return result
-        except subprocess.TimeoutExpired:
-            result.warning = f"扫描超时（>{timeout}s）"
-            return result
-        except OSError as exc:  # pragma: no cover - rare shell issues
-            result.warning = f"无法启动 git: {exc}"
-            return result
-
-        if proc.returncode == 0:
-            break
-
-        stderr = (proc.stderr or "").strip()
-        lower = stderr.lower()
-        if not trust_repo and (
-            "dubious ownership" in lower
-            or "safe.directory" in lower
-            or "detected dubious ownership" in lower
-        ):
-            trust_repo = True
-            continue
-        if "not a git repository" in lower:
-            # A stray .git file/dir inside a vendored dependency. Nothing to
-            # report: it is not a broken user repository.
-            return result
-
-        lines = stderr.splitlines()
-        result.warning = lines[-1] if lines else f"git exited {proc.returncode}"
-        return result
-
-    if not proc.stdout.strip():
-        # Nothing in the window: skip the remote/README/root/tag lookups.
-        # Cloned upstream projects would otherwise cost four extra git calls
-        # each for a report they do not contribute to.
-        return result
-
-    for chunk in proc.stdout.split("\x1e"):
-        chunk = chunk.strip("\n")
-        if not chunk.strip():
-            continue
-
-        lines = chunk.splitlines()
-        header = lines[0].split("\x1f", 4)
-        if len(header) < 5:
-            continue
-
-        commit_hash, date_s, author_email, author_name, subject = header
-        try:
-            dt = datetime.strptime(date_s, "%Y-%m-%dT%H:%M:%S")
-        except ValueError:
-            continue
-        if since_dt is not None and until_dt is not None:
-            if not (since_dt <= dt <= until_dt):
-                continue
-        elif not (start_year <= dt.year <= year):
-            continue
-
-        added_total = 0
-        deleted_total = 0
-        files = 0
-        changes: list[FileChange] = []
-
-        for line in lines[1:]:
-            if not line.strip():
-                continue
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            added = _parse_int(parts[0])
-            deleted = _parse_int(parts[1])
-            path = normalize_path("\t".join(parts[2:]))
-            files += 1
-            added_total += added
-            deleted_total += deleted
-
-            lang = language_for(path)
-            if lang is None:
-                continue
-            changes.append(
-                FileChange(
-                    path=path,
-                    lang=lang,
-                    lines=added + deleted,
-                    added=added,
-                    deleted=deleted,
+    git = ["git", "-C", str(repo_path)]
+    args = _history_args(author, use_mailmap, all_branches)
+    deadline = time.monotonic() + timeout
+    if cancel_check:
+        cancel_check()
+    try:
+        # Keep memory bounded for large repositories and retain subprocess.run's
+        # timeout while Git walks the history. The temporary file closes before
+        # any potentially large numstat output is requested.
+        with tempfile.TemporaryFile() as history:
+            for attempt in range(2):
+                proc = subprocess.run(
+                    [*git, *args], stdout=history, stderr=subprocess.PIPE,
+                    creationflags=_NO_WINDOW, encoding="utf-8", errors="replace",
+                    timeout=deadline - time.monotonic(),
                 )
-            )
+                if not proc.returncode:
+                    break
+                lower = proc.stderr.lower()
+                if not attempt and ("dubious ownership" in lower or "safe.directory" in lower):
+                    # Trust only the exact repository for these local commands.
+                    git.extend(["-c", f"safe.directory={repo_path.resolve().as_posix()}"])
+                    history.seek(0)
+                    history.truncate()
+                    continue
+                if "not a git repository" in lower or "does not have any commits yet" in lower:
+                    return result
+                proc.check_returncode()
+            history.seek(0)
+            selected = _read_history(history, result, start, end, identity, aliases, cancel_check)
+        if not selected:
+            result.total_commits = 0
+            return result
+        _load_changes(git, selected, deadline, cancel_check)
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        lines = stderr.strip().splitlines()
+        result.warning = lines[-1] if lines else f"git exited {exc.returncode}"
+    except FileNotFoundError:
+        result.warning = "找不到 git 命令"
+    except subprocess.TimeoutExpired:
+        result.warning = f"扫描超时（>{timeout}s）"
+    except OSError as exc:
+        result.warning = f"无法启动 git: {exc}"
 
-        result.commits.append(
-            Commit(
-                repo=name,
-                hash=commit_hash,
-                dt=dt,
-                subject=subject.strip(),
-                added=added_total,
-                deleted=deleted_total,
-                files=files,
-                author_email=author_email.strip(),
-                author_name=author_name.strip(),
-                changes=changes,
-            )
-        )
-
-    if identity is not None and not any(
-        matches_identity(c.author_email, c.author_name, identity, aliases)
-        for c in result.commits
-    ):
-        # A third-party clone with none of your commits: do not pay for its
-        # remote/README/tag history, and do not let it into lifetime totals.
-        return result
+    if result.warning:
+        # Never mix incomplete batches with successfully scanned repositories.
+        return RepoResult(path=repo_path, name=name, warning=result.warning)
 
     result.remote = _git_remote(repo_path)
     result.readme_line = _readme_line(repo_path)
     result.root, result.root_dt = _git_root_info(repo_path)
-    result.total_commits = _git_total_commits(
-        repo_path, _identity_strings(identity, aliases)
-    )
     result.tags_in_year = _git_tags_in_year(
-        repo_path, year, since_dt=since_dt, until_dt=until_dt
+        repo_path, year, since_dt=split_dt or since_dt, until_dt=until_dt
     )
-
+    if split_dt is not None:
+        result.previous_tags_in_year = _git_tags_in_year(
+            repo_path, year - 1, since_dt=since_dt,
+            until_dt=split_dt - timedelta(seconds=1),
+        )
+    elif since_year == year - 1:
+        result.previous_tags_in_year = _git_tags_in_year(repo_path, year - 1)
     return result
